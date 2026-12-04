@@ -5,7 +5,6 @@ import { inspect } from 'node:util'
 import { thrownBy } from './lib/aws.js'
 import {
     getFunctions,
-    listAccountFunctions,
     memorySize,
     checkEnvironmentSize,
     selectOwnFunctions,
@@ -191,36 +190,34 @@ describe('function layers', () => {
         globalThis.fetch = realFetch
     })
 
-    it('reads the layers a function runs with from the one listing of the account', async () => {
+    it('reads the layers a function runs with from its configuration', async () => {
         answer([
+            Response.json({ ResourceTagMappingList: [], PaginationToken: '' }),
             Response.json({
-                Functions: [
-                    {
-                        FunctionArn: deployed.id,
-                        FunctionName: 'staging-compose-render',
-                        Runtime: 'nodejs24.x',
-                        MemorySize: 512,
-                        Timeout: 15,
-                        Architectures: ['arm64'],
-                        CodeSha256: 'the code deployed before',
-                        CodeSize: 1024,
-                        Layers: [{ Arn: chromium, CodeSize: 81_000_000 }],
-                    },
-                ],
-                // eslint-disable-next-line unicorn/no-null
-                NextMarker: null,
+                FunctionArn: deployed.id,
+                FunctionName: 'staging-compose-render',
+                Runtime: 'nodejs24.x',
+                MemorySize: 512,
+                Timeout: 15,
+                Architectures: ['arm64'],
+                CodeSha256: 'the code deployed before',
+                CodeSize: 1024,
+                Layers: [{ Arn: chromium, CodeSize: 81_000_000 }],
             }),
         ])
 
-        assert.deepStrictEqual(
-            await getFunctions(context, await listAccountFunctions(context), 'staging', 'compose', [
-                'render',
-            ]),
-            [{ ...deployed, layers: [chromium] }],
-        )
-        assert.deepStrictEqual(requests, [
-            { request: 'GET /2015-03-31/functions/?', layers: undefined },
+        assert.deepStrictEqual(await getFunctions(context, 'staging', 'compose', ['render']), [
+            { ...deployed, layers: [chromium] },
         ])
+        assert.deepStrictEqual(
+            requests.filter(({ request }) => request.startsWith('GET ')),
+            [
+                {
+                    request: 'GET /2015-03-31/functions/staging-compose-render/configuration',
+                    layers: undefined,
+                },
+            ],
+        )
     })
 
     it('creates a function with its layers', async () => {

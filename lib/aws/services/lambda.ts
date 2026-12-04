@@ -4,8 +4,20 @@ import JSZip from 'jszip'
 import { createHash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { compare } from '../diff.js'
-import { type Context, awsRequest, retry, retryConflict, withoutBody } from '../lite.js'
+import {
+    type Context,
+    allSettledOrThrow,
+    awsRequest,
+    isNotFound,
+    RateLimit,
+    retry,
+    retryConflict,
+    retryNetwork,
+    withGrant,
+    withoutBody,
+} from '../lite.js'
 import type { Layers } from './layers.js'
+import { taggedFunctions } from './tagging.js'
 
 const environmentBytesMax = 4096
 
@@ -78,13 +90,30 @@ export async function syncLambda(
 // The Lambda control plane throttles a caller at a low shared rate: a deploy of 64 functions that
 // updated them all at once failed on it.
 const functionRequestsInFlightMax = 8
+// Reads of one function each (GetFunctionConfiguration, GetFunction): a service of 147 functions
+// read one at a time costs a deploy most of the 90 s the account listing did.
+export const functionReadsInFlightMax = 10
+// Lambda answers reads of one function faster than about 10 a second with CallerRateLimitExceeded
+// (700 throttled retries for 147 functions on dev); one bucket for every caller in the process,
+// taken by every attempt, a throttled one's retries included.
+const functionReadsPerSecond = 8
+const functionReadsBurst = 2
+const functionReads = new RateLimit(functionReadsPerSecond, functionReadsBurst)
 
-async function mapBounded<T, R>(items: T[], fn: (item: T) => Promise<R>) {
+function limited(context: Context): Context {
+    return { ...context, rateLimit: functionReads }
+}
+
+async function mapBounded<T, R>(
+    items: T[],
+    fn: (item: T) => Promise<R>,
+    inFlightMax = functionRequestsInFlightMax,
+) {
     const results: R[] = []
     const queue = items.entries()
     const failure = new AbortController()
-    await Promise.all(
-        Array.from({ length: Math.min(functionRequestsInFlightMax, items.length) }, async () => {
+    await allSettledOrThrow(
+        Array.from({ length: Math.min(inFlightMax, items.length) }, async () => {
             for (const [ix, item] of queue) {
                 if (failure.signal.aborted) {
                     return
@@ -169,10 +198,110 @@ export type AwsFunction = {
 }
 
 /**
-Every function whose name starts with `${prefix}-${service}-`, for reading a sibling's
-environment through the glue (`$SAME_AS`, `$PUBLIC_KEY`). It is a prefix match, so
-`staging-rentals-` also lists `staging-rentals-v2-*`: nothing may be created, updated or
-deleted from this list. `getFunctions` is for that, and pays for the exactness.
+The service's own functions, for sync to compare the reflection against: compare() deletes
+whatever is returned here but not reflected. A function is ours when its whole name is one the
+service reflects, whatever its tags, or when the tags createLambda wrote name this service and
+environment; the tagged ones the service no longer reflects are its surplus. One tag query finds
+the tagged, so a sibling's `staging-rentals-v2-*` under `staging-rentals-` is never a candidate,
+and no listing of the account is made. The deploy principal needs `tag:GetResources` and
+`lambda:GetFunctionConfiguration`.
+*/
+export async function getFunctions(
+    context: Context,
+    prefix: string,
+    service: string,
+    reflectedNames: string[],
+): Promise<AwsFunctionLite[]> {
+    const fnPrefix = `${prefix}-${service}-`
+    const names = new Map(
+        reflectedNames.map(name => [`${fnPrefix}${name}`.toLowerCase(), `${fnPrefix}${name}`]),
+    )
+    const surplus: { name: string; arn: string }[] = []
+    for (const { name, arn } of await taggedFunctions(context, prefix, [service])) {
+        if (!name.toLowerCase().startsWith(fnPrefix.toLowerCase())) {
+            context.log.warn(
+                `left alone: ${name} is tagged service=${service} environment=${prefix} but not named ${fnPrefix}*; delete or re-tag it by hand`,
+            )
+            continue
+        }
+        if (!names.has(name.toLowerCase())) {
+            surplus.push({ name, arn })
+        }
+    }
+    // The Tagging API answers from an index that may lag a re-tag: a function about to be deleted
+    // as surplus is deleted only if its own tags still say it is ours.
+    const confirmed = await mapBounded(
+        surplus,
+        async ({ name, arn }) => {
+            const tags = await findFunctionTags(context, { FunctionName: name, FunctionArn: arn })
+            return tags?.service === service && tags.environment === prefix ? name : undefined
+        },
+        functionReadsInFlightMax,
+    )
+    for (const name of confirmed) {
+        if (name !== undefined) {
+            names.set(name.toLowerCase(), name)
+        }
+    }
+    const found = await mapBounded(
+        names
+            .values()
+            .toArray()
+            .toSorted((a, b) => a.localeCompare(b)),
+        name => getFunctionConfiguration(context, name),
+        functionReadsInFlightMax,
+    )
+    return found.flatMap(fn => (fn ? [asLite(fn, fnPrefix)] : []))
+}
+
+/**
+The environments of the first two functions, by name, tagged for each of `services` on the stage
+and named `<stage>-<service>-…` for it, for reading a sibling's variables through the glue
+(`$SAME_AS`, `$PUBLIC_KEY`): two reads per sibling, not one per function, since 20 siblings can
+have a thousand. A service none of whose functions is tagged has none here, nor one a picked
+function of which is gone. A tagged function under another name is left out, so unlike 0.6.3's
+prefix match `rentals` never reads `rentals-v2`'s.
+*/
+const siblingReadsMax = 2
+
+export async function serviceEnvironments(
+    context: Context,
+    prefix: string,
+    services: string[],
+): Promise<{ name: string; service: string; env: { [key: string]: string } }[]> {
+    if (services.length === 0) {
+        return []
+    }
+    const tagged = (await taggedFunctions(context, prefix, services))
+        .filter(({ name, tags }) =>
+            name.toLowerCase().startsWith(`${prefix}-${tags.service ?? ''}-`.toLowerCase()),
+        )
+        // By code unit, so that the two picked do not depend on the host's locale.
+        .toSorted((a, b) => Number(a.name > b.name) - Number(a.name < b.name))
+    const read = Object.values(Object.groupBy(tagged, fn => fn.tags.service ?? '')).flatMap(
+        fns => fns?.slice(0, siblingReadsMax) ?? [],
+    )
+    const found = await mapBounded(
+        read,
+        async ({ name, tags }) => {
+            const fn = await getFunctionConfiguration(context, name)
+            return { name, service: tags.service ?? '', env: fn && environmentOf(fn) }
+        },
+        functionReadsInFlightMax,
+    )
+    // A picked function gone since the tag query means the sibling is being deployed, when its
+    // functions disagree: none of its answers is used, and the listing decides.
+    const deploying = new Set(found.filter(fn => fn.env === undefined).map(fn => fn.service))
+    return found.flatMap(({ name, service, env }) =>
+        env === undefined || deploying.has(service) ? [] : [{ name, service, env }],
+    )
+}
+
+/**
+Every function whose name starts with `${prefix}-${service}-`, from a listing of the account, in
+its order: the environment a deploy reads, as 0.6.3 read it, when the functions read by name or
+tag do not hold a value or disagree on one. It is a prefix match, so `staging-rentals-` also lists
+`staging-rentals-v2-*`: nothing may be created, updated or deleted from this list.
 */
 export function listFunctions(
     accountFunctions: AwsFunction[],
@@ -184,41 +313,43 @@ export function listFunctions(
 }
 
 /**
-The service's own functions, for sync to compare the reflection against: compare() deletes
-whatever is returned here but not reflected, so a prefix match would delete a sibling's
-`staging-rentals-v2-*` under `staging-rentals-`. A candidate is ours when its whole name is
-one the service reflects, or else when the tags createLambda wrote name this service and
-environment. ListFunctions carries no tags, so only an unreflected candidate (a handler the
-service no longer has, or a sibling's function) costs a ListTags call; a deploy that changes
-no handler names makes none. The deploy principal therefore needs `lambda:ListTags` on the
-functions under its prefix, beside the permissions it already has.
+The functions under the service's prefix in a listing of the account that 0.6.3 counted as its
+own and the reads by name and tag did not return, a function the Tagging API does not list yet:
+reflected, or tagged for this service and environment, so that sync deletes the surplus among them
+as 0.6.3 did. The rest are reported as 0.6.3 reported them: a sibling's quietly, any other with a
+warning, and never deleted or updated.
 */
-export async function getFunctions(
+export async function listedOwnFunctions(
     context: Context,
     accountFunctions: AwsFunction[],
     prefix: string,
     service: string,
     reflectedNames: string[],
+    read: { name: string }[],
 ): Promise<AwsFunctionLite[]> {
     const fnPrefix = `${prefix}-${service}-`.toLowerCase()
-    const candidates = withPrefix(accountFunctions, fnPrefix)
-    const ours = await selectOwnFunctions(candidates, fnPrefix, reflectedNames, {
-        service,
-        environment: prefix,
-        tagsOf: fn => getFunctionTags(context, fn),
-        leftAlone: (fn, tags) => {
-            if (typeof tags?.service === 'string' && tags.service !== service) {
-                // A sibling's function under a prefix of ours: expected, and quiet.
-                context.log.trace(`left alone: ${fn.FunctionName} belongs to ${tags.service}`)
-                return
-            }
-            // Untagged, or tagged for another environment under this one's prefix: nobody's
-            // by the rule, so it is never deleted or updated here; an operator decides.
-            context.log.warn(
-                `left alone: ${fn.FunctionName} is not tagged service=${service} environment=${prefix} (tags: ${JSON.stringify(tags ?? {})}); delete or re-tag it by hand if it is a leftover of this service`,
-            )
+    const readNames = new Set(read.map(fn => `${fnPrefix}${fn.name.toLowerCase()}`))
+    const ours = await selectOwnFunctions(
+        withPrefix(accountFunctions, fnPrefix).filter(
+            fn => !readNames.has(fn.FunctionName.toLowerCase()),
+        ),
+        fnPrefix,
+        reflectedNames,
+        {
+            service,
+            environment: prefix,
+            tagsOf: fn => getFunctionTags(context, fn),
+            leftAlone: (fn, tags) => {
+                if (typeof tags?.service === 'string' && tags.service !== service) {
+                    context.log.trace(`left alone: ${fn.FunctionName} belongs to ${tags.service}`)
+                    return
+                }
+                context.log.warn(
+                    `left alone: ${fn.FunctionName} is not tagged service=${service} environment=${prefix} (tags: ${JSON.stringify(tags ?? {})}); delete or re-tag it by hand if it is a leftover of this service`,
+                )
+            },
         },
-    })
+    )
     return ours.map(fn => asLite(fn, fnPrefix))
 }
 
@@ -228,21 +359,97 @@ export async function getFunctionTags(
     context: Context,
     fn: { FunctionName: string; FunctionArn: string },
 ) {
-    const { Tags } = await jsonResponse<{ Tags?: { [key: string]: string } }>(
-        retry(
-            context.log,
-            () =>
-                awsRequest(
-                    context,
-                    'GET',
-                    'lambda',
-                    `/2017-03-31/tags/${encodeURIComponent(fn.FunctionArn)}`,
-                ),
-            r => (r.status >= 500 ? 5 : undefined),
+    const { Tags } = await retryNetwork(context.log, () =>
+        jsonResponse<{ Tags?: { [key: string]: string } }>(
+            retry(
+                context.log,
+                () =>
+                    awsRequest(
+                        context,
+                        'GET',
+                        'lambda',
+                        `/2017-03-31/tags/${encodeURIComponent(fn.FunctionArn)}`,
+                    ),
+                r => (r.status >= 500 ? 5 : undefined),
+            ),
+            'Error reading tags of function ' + fn.FunctionName,
         ),
-        'Error reading tags of function ' + fn.FunctionName,
     )
     return Tags
+}
+
+// Undefined when the function is gone.
+async function findFunctionTags(
+    context: Context,
+    fn: { FunctionName: string; FunctionArn: string },
+) {
+    try {
+        return await getFunctionTags(context, fn)
+    } catch (e) {
+        if (isNotFound(e)) {
+            return undefined
+        }
+        throw e
+    }
+}
+
+/**
+Every function of the account. The API has no filter, and a listing takes 90 s and more on an
+account with 8,000 functions, so a deploy makes one only as a fallback (see Resolver), and
+`destroy` and the secret commands, which are rare, one each.
+*/
+export async function listAccountFunctions(context: Context) {
+    const funcs: AwsFunction[] = []
+    for (let marker = ''; ;) {
+        const page = await retryNetwork(context.log, () =>
+            jsonResponse<{
+                Functions: AwsFunction[]
+                NextMarker: string | null
+            }>(
+                awsRequest(limited(context), 'GET', 'lambda', `/2015-03-31/functions/?${marker}`),
+                'Error listing functions',
+            ),
+        )
+        funcs.push(...page.Functions)
+        if (page.NextMarker === null) {
+            return funcs
+        }
+        marker = `Marker=${encodeURIComponent(page.NextMarker)}`
+    }
+}
+
+function withPrefix(functions: AwsFunction[], fnPrefix: string) {
+    return functions.filter(fn => fn.FunctionName.toLowerCase().startsWith(fnPrefix))
+}
+
+// Undefined when there is no function of that name. Read through network errors and a failing
+// control plane; awsRequest rides out a throttle, and functionReads keeps it rare.
+async function getFunctionConfiguration(context: Context, name: string) {
+    try {
+        return await withGrant('lambda:GetFunctionConfiguration', () =>
+            retryNetwork(context.log, () =>
+                jsonResponse<AwsFunction>(
+                    retry(
+                        context.log,
+                        () =>
+                            awsRequest(
+                                limited(context),
+                                'GET',
+                                'lambda',
+                                `/2015-03-31/functions/${encodeURIComponent(name)}/configuration`,
+                            ),
+                        r => (r.status >= 500 ? 5 : undefined),
+                    ),
+                    'Error reading function ' + name,
+                ),
+            ),
+        )
+    } catch (e) {
+        if (isNotFound(e)) {
+            return undefined
+        }
+        throw e
+    }
 }
 
 /**
@@ -280,49 +487,14 @@ export async function selectOwnFunctions<T extends { FunctionName: string }>(
     return ours
 }
 
-/**
-Every function of the account. The API has no filter, and a listing takes about half a minute on
-an account with 2,600 functions, so a deploy makes one and shares it (see Resolver).
-*/
-export async function listAccountFunctions(context: Context) {
-    const funcs: AwsFunction[] = []
-    let marker = ''
-    for (;;) {
-        const page = await jsonResponse<{
-            Functions: AwsFunction[]
-            NextMarker: string | null
-        }>(
-            awsRequest(context, 'GET', 'lambda', `/2015-03-31/functions/?${marker}`),
-            'Error listing functions',
-        )
-        funcs.push(...page.Functions)
-        if (page.NextMarker === null) {
-            break
-        }
-        marker = `Marker=${encodeURIComponent(page.NextMarker)}`
-    }
-    return funcs
-}
-
-function withPrefix(functions: AwsFunction[], fnPrefix: string) {
-    return functions.filter(fn => fn.FunctionName.toLowerCase().startsWith(fnPrefix))
-}
-
-// An environment AWS could not decrypt reads as no variables at all: taken as such, a deploy
-// would generate new values over the ones the function holds, and a check would find nothing.
 function asLite(fn: AwsFunction, fnPrefix: string): AwsFunctionLite {
-    if (fn.Environment?.Error) {
-        throw new Error(
-            `Function ${fn.FunctionName}: environment unreadable (${fn.Environment.Error.ErrorCode})`,
-        )
-    }
     return {
         id: fn.FunctionArn,
         name: fn.FunctionName.slice(fnPrefix.length),
         runtime: fn.Runtime,
         memory: fn.MemorySize,
         timeout: fn.Timeout,
-        env: fn.Environment?.Variables ?? {},
+        env: environmentOf(fn),
         cpus: fn.Architectures,
         layers: fn.Layers?.map(layer => layer.Arn) ?? [],
         hash: fn.CodeSha256,
@@ -331,6 +503,17 @@ function asLite(fn: AwsFunction, fnPrefix: string): AwsFunctionLite {
                 ? `${fn.CodeSize} bytes`
                 : `${Math.ceil(fn.CodeSize / 102.4) / 10} KiB`,
     }
+}
+
+// An environment AWS could not decrypt reads as no variables at all: taken as such, a deploy
+// would generate new values over the ones the function holds, and a check would find nothing.
+function environmentOf(fn: AwsFunction) {
+    if (fn.Environment?.Error) {
+        throw new Error(
+            `Function ${fn.FunctionName}: environment unreadable (${fn.Environment.Error.ErrorCode})`,
+        )
+    }
+    return fn.Environment?.Variables ?? {}
 }
 
 type Target = {

@@ -6,7 +6,7 @@ import { syncTimeToLive } from './services/dynamodb.js'
 import { syncEventBridge } from './services/event-bridge.js'
 import { type Concurrency, desiredConcurrency, syncConcurrency } from './services/concurrency.js'
 import type { Layers } from './services/layers.js'
-import { type AwsFunction, getFunctions, syncLambda } from './services/lambda.js'
+import { type AwsFunctionLite, syncLambda } from './services/lambda.js'
 import {
     assignPolicy,
     checkPolicyStatements,
@@ -21,12 +21,11 @@ export async function getCurrentState(
     context: Context,
     prefix: string,
     service: string,
-    reflectedNames: string[],
-    accountFunctions: Promise<AwsFunction[]>,
+    ownFunctions: Promise<AwsFunctionLite[]>,
 ) {
     const [role, { functions, triggers }, apis] = await Promise.all([
         getRole(context, prefix, service),
-        getFunctionsWithTriggers(context, prefix, service, reflectedNames, accountFunctions),
+        getFunctionsWithTriggers(context, prefix, service, ownFunctions),
         getApi(context, prefix, service),
     ])
     return { role, functions, triggers, apis }
@@ -36,16 +35,9 @@ async function getFunctionsWithTriggers(
     context: Context,
     prefix: string,
     service: string,
-    reflectedNames: string[],
-    accountFunctions: Promise<AwsFunction[]>,
+    ownFunctions: Promise<AwsFunctionLite[]>,
 ) {
-    const functions = await getFunctions(
-        context,
-        await accountFunctions,
-        prefix,
-        service,
-        reflectedNames,
-    )
+    const functions = await ownFunctions
     return { functions, triggers: await getTriggers(context, prefix, service, functions) }
 }
 

@@ -1,5 +1,5 @@
 import { type SecretArguments } from '../arguments.js'
-import { AwsError, type Context, awsJson } from '../aws/lite.js'
+import { AwsError, type Context, allSettledOrThrow, awsJson } from '../aws/lite.js'
 import { listAccountFunctions } from '../aws/services/lambda.js'
 import { parameterName } from '../glue.js'
 import {
@@ -138,7 +138,7 @@ export async function check(command: Command, args: SecretArguments) {
     if (args.service !== undefined) {
         requireService(command, args.service)
     }
-    const [all, rows] = await Promise.all([
+    const [all, rows] = await allSettledOrThrow([
         listAccountFunctions(context),
         describe(context, { Key: 'Path', Option: 'Recursive' }, `/${stage}`),
     ])

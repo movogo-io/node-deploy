@@ -3,10 +3,22 @@ import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { Reflection } from '@movogo-io/host/reflect'
 import { isServiceName } from './aws/destroy.js'
-import { AwsError } from './aws/lite.js'
+import { AwsError, allSettledOrThrow } from './aws/lite.js'
 
 export type Resolver = {
-    getEnvironment(prefix: string, service: string): Promise<{ [key: string]: string }>
+    getEnvironments(
+        prefix: string,
+        services: string[],
+    ): Promise<{ [service: string]: { [key: string]: string } }>
+    getOwnEnvironment(prefix: string, service: string): Promise<{ [key: string]: string }>
+    /**
+    The environments of `services` as a listing of the account finds them, by name prefix: the
+    fallback for a value the reads by name and by tag did not find.
+    */
+    getListedEnvironments(
+        prefix: string,
+        services: string[],
+    ): Promise<{ [service: string]: { [key: string]: string } }>
     getBaseUrl(prefix: string, service: string): Promise<string | undefined>
     /**
     The parameters of those names that hold a credential: a name that is not there, an empty
@@ -72,8 +84,8 @@ export async function getGlue(
         )
     }
     // Awaited here, and so before the build and any write: the block's refusals and the
-    // parameters' fetch. What is left waits on the account's function listing, half a minute
-    // long, and stays a promise beside the build.
+    // parameters' fetch. What is left waits on the reads of the deployed functions, and stays a
+    // promise beside the build.
     const prepared = await prepareEnv(env ?? {}, secrets ?? {}, prefix, service, resolver, {
         file,
         services: glue.services,
@@ -179,13 +191,15 @@ export function stageEntrypoints(
         kept,
         types,
         functionNames: [...kept.http, ...kept.timers, ...kept.events].map(fn => fn.name),
-        ownedNames: [...reflected.http, ...reflected.timers, ...reflected.events].map(
-            fn => fn.name,
-        ),
+        ownedNames: ownedNamesOf(reflected),
         ownedTimerNames: reflected.timers.map(fn => fn.name),
         newTimers: glue.newTimers,
         omitted: glue.omit,
     }
+}
+
+export function ownedNamesOf(reflected: Reflection) {
+    return [...reflected.http, ...reflected.timers, ...reflected.events].map(fn => fn.name)
 }
 
 export function glueFilePath(path: string, gluePath?: string) {
@@ -385,6 +399,8 @@ type Variable = {
         environment?: string | typeof own
         baseUrl?: string
     }
+    // The key of the deployed environment the value is read from, for one read from there.
+    copies?: (match: RegExpMatchArray, key: string) => string | undefined
     value: (
         prefix: string,
         service: string,
@@ -409,6 +425,7 @@ const variables: Variable[] = [
     {
         pattern: /\$PRIVATE_KEY\(([^)]+)\)/gu,
         source: () => ({ environment: own }),
+        copies: (_match, key) => key,
         value: (_prefix, service, [_, curve], key, env) =>
             env[service]?.[key] ??
             // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
@@ -422,18 +439,21 @@ const variables: Variable[] = [
     {
         pattern: /\$ASK\(([^)]*)\)/gu,
         source: () => ({ environment: own }),
+        copies: (_match, key) => key,
         value: (_prefix, service, [_, hint], key, env, _url) =>
             env[service]?.[key] ?? missing(hint ? `ASK implementation: ${hint}` : 'ASK'),
     },
     {
         pattern: /\$RANDOM\(([0-9]+)\)/gu,
         source: () => ({ environment: own }),
+        copies: (_match, key) => key,
         value: (_prefix, service, [_, bits], key, env, _url) =>
             env[service]?.[key] ?? randomBytes(Math.ceil(Number(bits) / 8)).toString('hex'),
     },
     {
         pattern: /\$SAME_AS\(([^,]+),([^)]+)\)/gu,
         source: match => ({ environment: match[1] }),
+        copies: match => match[2],
         value: (_prefix, _service, [, service, key], _key, env, _url) =>
             // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
             env[service!]?.[key!] ??
@@ -445,6 +465,7 @@ const variables: Variable[] = [
     {
         pattern: /\$PUBLIC_KEY\(([^,]+),([^)]+)\)/gu,
         source: match => ({ environment: match[1] }),
+        copies: match => match[2],
         value: (_prefix, _service, [, service, key], _key, env) =>
             publicKeyOf(
                 // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
@@ -873,17 +894,24 @@ async function expandEnv({
     const referencedEnvironments: string[] = []
     const referencedBaseUrls: string[] = []
     const selfReferencing: { key: string; v: Variable; match: RegExpMatchArray }[] = []
+    const copies: { service: string; key: string }[] = []
     for (const [key, value] of Object.entries(env)) {
         for (const v of variables) {
             for (const match of value.matchAll(v.pattern)) {
                 const source = v.source(match)
                 const sourceEnvName = source.environment === own ? service : source.environment
+                let inMemory = false
                 if (sourceEnvName && !referencedEnvironments.includes(sourceEnvName)) {
                     if (source.environment === service) {
                         selfReferencing.push({ key, v, match })
+                        inMemory = true
                     } else {
                         referencedEnvironments.push(sourceEnvName)
                     }
+                }
+                const copied = v.copies?.(match, key)
+                if (copied !== undefined && sourceEnvName && !inMemory) {
+                    copies.push({ service: sourceEnvName, key: copied })
                 }
                 if (source.baseUrl && !referencedBaseUrls.includes(source.baseUrl)) {
                     referencedBaseUrls.push(source.baseUrl)
@@ -891,11 +919,27 @@ async function expandEnv({
             }
         }
     }
-    const [deployed, baseUrls] = await Promise.all([
-        fetchEnvironments(prefix, referencedEnvironments, resolver),
+    const [siblings, deployedOwn, baseUrls] = await allSettledOrThrow([
+        resolver.getEnvironments(
+            prefix,
+            referencedEnvironments.filter(s => s !== service),
+        ),
+        referencedEnvironments.includes(service)
+            ? resolver.getOwnEnvironment(prefix, service)
+            : undefined,
         fetchBaseUrls(prefix, referencedBaseUrls, resolver),
     ])
-    const environments = withoutOwnReferenceText(deployed, prefix, service, glue)
+    const environments = withoutOwnReferenceText(
+        await withListedFallback(
+            deployedOwn ? { ...siblings, [service]: deployedOwn } : siblings,
+            copies,
+            prefix,
+            resolver,
+        ),
+        prefix,
+        service,
+        glue,
+    )
     for (const v of variables) {
         for (const [key, value] of Object.entries(env)) {
             env[key] = value.replaceAll(v.pattern, (substring, ...matches: string[]) => {
@@ -1013,11 +1057,40 @@ function sourceOfReferenceText(
     )
 }
 
-async function fetchEnvironments(prefix: string, services: string[], resolver: Resolver) {
+/**
+A value read from a deployed environment that the functions read by name and by tag do not hold,
+or disagree on (the resolver leaves such a key out), is looked for in a listing of the account
+before a sibling is called not deployed or an own value is generated: the Tagging API may not list
+a function created a moment ago. Only those keys are taken from the listing; a key read by name or
+tag keeps that value, whatever else made the deploy list. A redeploy that finds every value makes
+no listing.
+*/
+async function withListedFallback(
+    deployed: { [service: string]: { [key: string]: string } },
+    copies: { service: string; key: string }[],
+    prefix: string,
+    resolver: Resolver,
+) {
+    const unresolved = copies.filter(({ service, key }) => deployed[service]?.[key] === undefined)
+    if (unresolved.length === 0) {
+        return deployed
+    }
+    const listed = await resolver.getListedEnvironments(prefix, [
+        ...new Set(unresolved.map(({ service }) => service)),
+    ])
     return Object.fromEntries(
-        await Promise.all(
-            services.map(async s => [s, await resolver.getEnvironment(prefix, s)] as const),
-        ),
+        Object.entries(deployed).map(([service, read]) => [
+            service,
+            {
+                ...read,
+                ...Object.fromEntries(
+                    unresolved.flatMap(({ service: source, key }) => {
+                        const value = source === service ? listed[service]?.[key] : undefined
+                        return value === undefined ? [] : [[key, value]]
+                    }),
+                ),
+            },
+        ]),
     )
 }
 

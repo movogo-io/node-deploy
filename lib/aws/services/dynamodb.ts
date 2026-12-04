@@ -1,5 +1,5 @@
 import { jsonResponse } from '@riddance/fetch'
-import { type Context, awsRequest, retry } from '../lite.js'
+import { type Context, awsRequest, retry, retryNetwork } from '../lite.js'
 
 // The attribute @movogo-io/dynamodb-docs projects a document's expiry into, and the one it
 // enables TTL on when it creates a table on first write.
@@ -63,10 +63,12 @@ export function timeToLiveAction(description: TimeToLiveDescription | undefined)
 async function listTables(context: Context, tablePrefix: string) {
     const tables: string[] = []
     for (let start: string | undefined; ;) {
-        const page = await dynamoRequest<{ TableNames: string[]; LastEvaluatedTableName?: string }>(
-            context,
-            'ListTables',
-            { ExclusiveStartTableName: start },
+        const page = await retryNetwork(context.log, () =>
+            dynamoRequest<{ TableNames: string[]; LastEvaluatedTableName?: string }>(
+                context,
+                'ListTables',
+                { ExclusiveStartTableName: start },
+            ),
         )
         tables.push(...page.TableNames.filter(name => name.startsWith(tablePrefix)))
         if (!page.LastEvaluatedTableName) {

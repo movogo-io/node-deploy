@@ -1,7 +1,7 @@
 import { jsonResponse, okResponse } from '@riddance/fetch'
 import type { Reflection } from '@movogo-io/host/reflect'
 import { isSlot } from '../../glue.js'
-import { awsRequest, type Context } from '../lite.js'
+import { awsRequest, type Context, retryNetwork } from '../lite.js'
 import { selectOwnFunctions } from './lambda.js'
 
 /**
@@ -147,10 +147,12 @@ async function deleteRule(context: Context, name: string, fullName: string) {
 export async function listRules(context: Context, namePrefix: string) {
     const rules = []
     for (let next: string | undefined; ;) {
-        const page = await events<{
-            Rules: { Name: string; Arn: string; State: string }[]
-            NextToken?: string
-        }>(context, 'ListRules', { NamePrefix: namePrefix, NextToken: next }, 'listing rules')
+        const page = await retryNetwork(context.log, () =>
+            events<{
+                Rules: { Name: string; Arn: string; State: string }[]
+                NextToken?: string
+            }>(context, 'ListRules', { NamePrefix: namePrefix, NextToken: next }, 'listing rules'),
+        )
         rules.push(...page.Rules)
         if (!page.NextToken) {
             return rules

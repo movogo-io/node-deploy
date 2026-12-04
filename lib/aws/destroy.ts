@@ -1,7 +1,7 @@
 import { isSlot } from '../glue.js'
 import { checkAccount, checkSlot, checkStage } from './account.js'
 import { credentialsSource } from './credentials.js'
-import { type Context } from './lite.js'
+import { type Context, isNotFound } from './lite.js'
 import { deleteApi, getApis } from './services/api-gateway.js'
 import { deleteLogGroup, listLogGroups } from './services/cloud-watch.js'
 import {
@@ -218,7 +218,7 @@ async function remove(context: Context, deletion: Deletion) {
             await deleteApi(context, deletion.id)
             return
         case 'function':
-            await deleteFunction(context, deletion.name)
+            await deleteFunctionIfThere(context, deletion.name)
             return
         case 'topic':
             await deleteTopic(context, deletion.arn)
@@ -231,6 +231,18 @@ async function remove(context: Context, deletion: Deletion) {
             return
         case 'log group':
             await deleteLogGroup(context, deletion.name)
+    }
+}
+
+// A function may be gone since the plan was listed, by a run of destroy that stopped half way.
+async function deleteFunctionIfThere(context: Context, name: string) {
+    try {
+        await deleteFunction(context, name)
+    } catch (e) {
+        if (!isNotFound(e)) {
+            throw e
+        }
+        context.log.trace(`function ${name} was already gone`)
     }
 }
 

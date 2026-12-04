@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { getApi, syncGateway } from '../lib/aws/services/api-gateway.js'
 import { syncEventBridge } from '../lib/aws/services/event-bridge.js'
-import { getFunctions, listAccountFunctions, syncLambda } from '../lib/aws/services/lambda.js'
+import { getFunctions, syncLambda } from '../lib/aws/services/lambda.js'
 import { getCurrentState, sync } from '../lib/aws/sync.js'
 import { getGlue, stageEntrypoints, withoutOmitted } from '../lib/glue.js'
 import { context, stubAws } from './lib/aws.js'
@@ -39,7 +39,9 @@ describe('the entrypoints a glue omits', () => {
         glueFile,
     )
     const resolver = {
-        getEnvironment: () => Promise.resolve({}),
+        getEnvironments: () => Promise.resolve({}),
+        getOwnEnvironment: () => Promise.resolve({}),
+        getListedEnvironments: () => Promise.resolve({}),
         getBaseUrl: () => Promise.resolve(undefined),
         getParameters: () => Promise.resolve([]),
     }
@@ -221,27 +223,24 @@ describe('the entrypoints a glue omits', () => {
                 { fileName: 'index.js', code: 'exports.handler = () => {}' },
             ]),
         )
-        const aws = stubAws(({ method, path, parameters }) => {
-            if (path === '/2015-03-31/functions/') {
+        const aws = stubAws(({ method, service, path, parameters }) => {
+            if (service === 'tagging') {
+                return { ResourceTagMappingList: [], PaginationToken: '' }
+            }
+            if (path === '/2015-03-31/functions/dev-svc-internal-reset/configuration') {
                 return {
-                    Functions: [
-                        {
-                            FunctionArn: arnOf('internal-reset'),
-                            FunctionName: 'dev-svc-internal-reset',
-                            Runtime: 'nodejs24.x',
-                            MemorySize: 512,
-                            Timeout: 15,
-                            Architectures: ['arm64'],
-                            CodeSha256: 'the code deployed before',
-                            CodeSize: 1024,
-                        },
-                    ],
-                    // eslint-disable-next-line unicorn/no-null -- as Lambda ends a listing
-                    NextMarker: null,
+                    FunctionArn: arnOf('internal-reset'),
+                    FunctionName: 'dev-svc-internal-reset',
+                    Runtime: 'nodejs24.x',
+                    MemorySize: 512,
+                    Timeout: 15,
+                    Architectures: ['arm64'],
+                    CodeSha256: 'the code deployed before',
+                    CodeSize: 1024,
                 }
             }
-            if (path.startsWith('/2017-03-31/tags/')) {
-                return { Tags: {} }
+            if (path.endsWith('/configuration')) {
+                return Response.json({}, { status: 404 })
             }
             return method === 'POST'
                 ? { FunctionArn: `arn:function:${String(parameters.FunctionName)}` }
@@ -249,17 +248,11 @@ describe('the entrypoints a glue omits', () => {
         })
         try {
             await syncLambda(context, 'dev', [], kept, {}, 'arn:role', code, {})
-            const deployed = await getFunctions(
-                context,
-                await listAccountFunctions(context),
-                'dev',
-                'svc',
-                ownedNames,
-            )
+            const deployed = await getFunctions(context, 'dev', 'svc', ownedNames)
             await syncLambda(context, 'dev', deployed, kept, {}, 'arn:role', code, {})
 
             const requests = aws.calls
-                .filter(call => call.method !== 'GET')
+                .filter(call => call.method !== 'GET' && call.service !== 'tagging')
                 .map(({ method, path, parameters }) =>
                     method === 'POST'
                         ? `create ${String(parameters.FunctionName)}`
@@ -340,6 +333,9 @@ describe('the entrypoints a glue omits', () => {
             if (call.method === 'POST' && call.path === '/2015-03-31/functions') {
                 return { FunctionArn: arnOf('sweep') }
             }
+            if (call.path.endsWith('/configuration')) {
+                return Response.json({}, { status: 404 })
+            }
             switch (call.action) {
                 case 'GetRole':
                     return { GetRoleResponse: { GetRoleResult: { Role: { Arn: 'arn:role' } } } }
@@ -358,7 +354,12 @@ describe('the entrypoints a glue omits', () => {
                 context,
                 'dev',
                 'svc',
-                await getCurrentState(context, 'dev', 'svc', ownedNames, Promise.resolve([])),
+                await getCurrentState(
+                    context,
+                    'dev',
+                    'svc',
+                    getFunctions(context, 'dev', 'svc', ownedNames),
+                ),
                 timersOnly,
                 [],
                 [],

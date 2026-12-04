@@ -12,6 +12,60 @@ deploy --help
 
 `<path>` defaults to the current directory and the glue file to `../glue/glue.json` beside it.
 
+## Upgrading from 0.6.3
+
+**Before your first deploy, grant two permissions.** The deploying identity, a slot's role
+included, needs **`tag:GetResources`** (account-wide; the action takes no resource) and
+**`lambda:GetFunctionConfiguration`** on the stage's functions, beside what 0.6.3 needs. Without
+them a deploy fails at once, naming the action it was refused.
+`lambda:ListFunctions` and `lambda:ListTags` stay required: a deploy uses them only as a
+fallback (below), and `destroy` and the `secret` commands as 0.6.3 did.
+
+- **No listing of the account in a normal deploy.** 0.6.3 listed every Lambda function of the
+  account on each deploy (93 s for 8,208 functions, and the listing could fail the deploy with
+  `ETIMEDOUT`). 0.6.4 reads the service's functions by the names of its entrypoints and by one
+  query of the Resource Groups Tagging API for those tagged `environment=<stage>` and
+  `service=<service>`, which `createLambda` has always written. The tagged ones the code no
+  longer has are deleted, as before. A sibling's environment (`$SAME_AS`, `$PUBLIC_KEY`) comes
+  from one tag query for all the siblings a block refers to and two reads per sibling: the
+  first two of its tagged functions named `<stage>-<sibling>-…`, by name (one for a sibling
+  with one function). A value is taken when both hold the key alike; when one lacks it, they
+  disagree, or one of the two is gone (the sibling is being deployed), the listing below decides
+  it. Unlike 0.6.3, the tag path never reads a sibling whose name starts the same: `rentals` no
+  longer sees `rentals-v2`'s values, though a key that falls back to the listing still matches
+  by name prefix, as 0.6.3 did.
+- **The listing is the fallback where the Tagging API may not see a function yet**, as after a
+  create. A deploy lists the account once, and reads the values from it as 0.6.3 did (by name
+  prefix), before it:
+  - generates a `$PRIVATE_KEY` or `$RANDOM` value, or fails an `$ASK`, because no function read
+    by name or by tag holds the key;
+  - fails a sibling's value as not deployed ("Has it been deployed?");
+  - takes a value that the functions read for one service hold differently, or, for a sibling,
+    that one of its two functions read lacks.
+  The listing supplies only the keys that were missing or disagreed; every value read by name
+  or tag is kept, so a value cannot change between deploys because another key made one list
+  the account. When it listed the
+  account, a function under the service's prefix that is tagged for the service and stage but
+  was not found by the tag query is its own, and deleted when the code no longer has it, as
+  0.6.3 did; for any other that is neither its own nor a sibling's it reports 0.6.3's "left
+  alone: … delete or re-tag it by hand". A redeploy that finds every value makes no listing.
+- **`destroy` and the `secret` commands list the account as 0.6.3 did.** They are rare, and
+  what they find and report is unchanged. `destroy` now reports a function that was already
+  gone when it came to delete it instead of failing.
+- **Lambda's per-function reads are rate-limited** to 8 a second, two at once and ten in
+  flight, across the process, every retry included; so are the pages of a listing. Faster,
+  Lambda answers with `CallerRateLimitExceeded`.
+- **Network errors on reads are retried**: a tag query, a function's configuration, a page of
+  the listing, of `ListTables`, of the HTTP APIs, of the log groups, of the timer rules or of an
+  IAM listing, and `GetRole`, that fails on `ETIMEDOUT`, `ECONNRESET`, `EPIPE`,
+  `UND_ERR_CONNECT_TIMEOUT`, `EAI_AGAIN`, `ENOTFOUND`, `socket hang up` or undici's
+  `terminated` is asked again after 1, 2, 4 and 8 s, five tries in all. A throttle is handled as
+  before; the Tagging API's (`ThrottledException`) is now known as one.
+- One change in what a deploy reads: a sibling's environment no longer takes in a service whose
+  name starts the same. Under 0.6.3, `$SAME_AS(rentals,…)` also absorbed `rentals-v2`'s
+  variables; now it does not, except for a key that comes from the listing, which matches by
+  name prefix as 0.6.3 did.
+
 ## Upgrading from 0.6.2
 
 Nothing is asked of a glue file that declares none of the new settings: every stage, slots

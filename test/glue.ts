@@ -28,9 +28,23 @@ function fake({ environments = {}, baseUrls = {}, parameters = {}, denied }: Set
     return {
         asked,
         resolver: {
-            getEnvironment: (prefix: string, service: string) => {
+            getListedEnvironments: (_prefix: string, services: string[]) =>
+                Promise.resolve(
+                    Object.fromEntries(
+                        services.map(service => [service, environments[service] ?? {}]),
+                    ),
+                ),
+            getOwnEnvironment: (prefix: string, service: string) => {
                 asked.environments.push(`${prefix}-${service}`)
                 return Promise.resolve(environments[service] ?? {})
+            },
+            getEnvironments: (prefix: string, services: string[]) => {
+                asked.environments.push(...services.map(service => `${prefix}-${service}`))
+                return Promise.resolve(
+                    Object.fromEntries(
+                        services.map(service => [service, environments[service] ?? {}]),
+                    ),
+                )
             },
             getBaseUrl: (_prefix: string, service: string) => Promise.resolve(baseUrls[service]),
             getParameters: (names: string[]) => {
@@ -856,7 +870,14 @@ describe('a parameter that cannot be deployed', () => {
             const aws = stubAws(() => answer)
             try {
                 await assert.rejects(
-                    resolveEnv({}, secrets, 'dev', 'svc', new Resolver(context), glue),
+                    resolveEnv(
+                        {},
+                        secrets,
+                        'dev',
+                        'svc',
+                        new Resolver(context, () => Promise.resolve([])),
+                        glue,
+                    ),
                     {
                         message:
                             'Parameter /dev/svc/A is missing. Put it: deploy secret put dev svc A --glue glue.test.json',
@@ -886,7 +907,14 @@ describe('a parameter that cannot be deployed', () => {
         )
         try {
             await assert.rejects(
-                resolveEnv({}, secrets, 'dev', 'svc', new Resolver(context), glue),
+                resolveEnv(
+                    {},
+                    secrets,
+                    'dev',
+                    'svc',
+                    new Resolver(context, () => Promise.resolve([])),
+                    glue,
+                ),
                 {
                     message:
                         "Not allowed to read or decrypt /dev/svc/A, /dev/svc/B: check the deployer's policy and the stage key's Deployers.",
@@ -903,7 +931,14 @@ describe('a parameter that cannot be deployed', () => {
         )
         try {
             await assert.rejects(
-                resolveEnv({}, secrets, 'dev', 'svc', new Resolver(context), glue),
+                resolveEnv(
+                    {},
+                    secrets,
+                    'dev',
+                    'svc',
+                    new Resolver(context, () => Promise.resolve([])),
+                    glue,
+                ),
                 { name: 'AwsError', code: 'ValidationException' },
             )
         } finally {
@@ -922,7 +957,9 @@ describe('a parameter that cannot be deployed', () => {
             })),
         }))
         try {
-            const parameters = await new Resolver(context).getParameters(names)
+            const parameters = await new Resolver(context, () => Promise.resolve([])).getParameters(
+                names,
+            )
 
             assert.deepStrictEqual(
                 parameters,
@@ -1002,23 +1039,36 @@ describe('a deploy’s glue', () => {
 })
 
 describe('a function whose environment cannot be read', () => {
-    it('is fatal to whoever lists it', async () => {
-        const aws = stubAws(() => ({
-            Functions: [
-                {
-                    FunctionName: 'dev-svc-get',
-                    FunctionArn: 'arn:aws:lambda:eu-north-1:123456789012:function:dev-svc-get',
-                    Environment: {
-                        Error: { ErrorCode: 'AccessDeniedException', Message: 'throwaway' },
-                    },
-                },
-            ],
-            NextMarker: jsonNull,
-        }))
+    it('is fatal to whoever reads it', async () => {
+        const aws = stubAws(({ service }) =>
+            service === 'tagging'
+                ? {
+                      ResourceTagMappingList: [
+                          {
+                              ResourceARN:
+                                  'arn:aws:lambda:eu-north-1:123456789012:function:dev-svc-get',
+                              Tags: [
+                                  { Key: 'environment', Value: 'dev' },
+                                  { Key: 'service', Value: 'svc' },
+                              ],
+                          },
+                      ],
+                  }
+                : {
+                      FunctionName: 'dev-svc-get',
+                      FunctionArn: 'arn:aws:lambda:eu-north-1:123456789012:function:dev-svc-get',
+                      Environment: {
+                          Error: { ErrorCode: 'AccessDeniedException', Message: 'throwaway' },
+                      },
+                  },
+        )
         try {
-            await assert.rejects(new Resolver(context).getEnvironment('dev', 'svc'), {
-                message: 'Function dev-svc-get: environment unreadable (AccessDeniedException)',
-            })
+            await assert.rejects(
+                new Resolver(context, () => Promise.resolve([])).getEnvironments('dev', ['svc']),
+                {
+                    message: 'Function dev-svc-get: environment unreadable (AccessDeniedException)',
+                },
+            )
         } finally {
             aws.restore()
         }
@@ -1101,7 +1151,7 @@ describe('a refused read of more than ten parameters', () => {
                     },
                     'dev',
                     'svc',
-                    new Resolver(context),
+                    new Resolver(context, () => Promise.resolve([])),
                     {
                         file,
                         services: {},

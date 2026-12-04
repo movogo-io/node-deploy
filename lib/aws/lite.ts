@@ -15,6 +15,8 @@ export function localAwsEnv(
 export type Context = {
     log: { trace: (message: string) => void; warn: (message: string) => void }
     env: { [key: string]: string | undefined }
+    // Taken before every attempt of a request, a throttled one's retries included.
+    rateLimit?: { take: () => Promise<void> }
 }
 
 export function awsRequest(
@@ -66,7 +68,7 @@ export function awsBinaryRequest(
 }
 
 async function awsStringRequest(
-    { env, log }: Context,
+    { env, log, rateLimit }: Context,
     method: string,
     service: string,
     path: string,
@@ -105,6 +107,7 @@ async function awsStringRequest(
         body,
     })
     for (let retries = 0; ; ++retries) {
+        await rateLimit?.take()
         const response = await fetch(uri, {
             method,
             headers,
@@ -150,7 +153,7 @@ function retryAfterMs(value: string | undefined) {
 }
 
 /**
-Lambda throttles with a 429; IAM, EventBridge and DynamoDB with a 400 told apart from a real
+Lambda throttles with a 429; IAM, EventBridge, DynamoDB and the Tagging API with a 400 told apart from a real
 client error only by the error code in the body, as JSON (`__type`, `Error.Code`) or as XML.
 */
 export async function isThrottled(response: Response) {
@@ -166,6 +169,8 @@ export async function isThrottled(response: Response) {
 const throttlingErrors = new Set([
     'Throttling',
     'ThrottlingException',
+    // The Resource Groups Tagging API's.
+    'ThrottledException',
     'TooManyRequestsException',
     'RequestLimitExceeded',
     'ProvisionedThroughputExceededException',
@@ -328,6 +333,98 @@ export async function withoutBody(
     }
 }
 
+/**
+A token bucket: `perSecond` requests a second, `burst` at once. A caller takes its token at once
+and waits off what it owes, so callers that come together are spread out in the order they came.
+*/
+export class RateLimit {
+    readonly #perSecond
+    readonly #burst
+    readonly #clock
+    readonly #wait
+    #tokens
+    #refilledMs
+
+    constructor(
+        perSecond: number,
+        burst: number,
+        clock: () => number = () => performance.now(),
+        wait: (ms: number) => Promise<unknown> = setTimeout,
+    ) {
+        this.#perSecond = perSecond
+        this.#burst = burst
+        this.#clock = clock
+        this.#wait = wait
+        this.#tokens = burst
+        this.#refilledMs = clock()
+    }
+
+    async take() {
+        const nowMs = this.#clock()
+        this.#tokens = Math.min(
+            this.#burst,
+            this.#tokens + ((nowMs - this.#refilledMs) * this.#perSecond) / 1000,
+        )
+        this.#refilledMs = nowMs
+        this.#tokens -= 1
+        if (this.#tokens < 0) {
+            await this.#wait((-this.#tokens * 1000) / this.#perSecond)
+        }
+    }
+}
+
+const networkTriesMax = 5
+const networkDelayMs = 1000
+
+/**
+A read whose connection failed, timed out or was cut off half way through its answer (F19: a
+listing of the account died on `terminated … read ETIMEDOUT`) is made again, `read` whole, body
+included: 1 s, 2 s, 4 s and 8 s apart, five tries in all. Only for reads: a write that lost its
+answer may have been made. A throttle is ridden out by awsRequest beneath.
+*/
+export async function retryNetwork<T>(
+    log: Context['log'],
+    read: () => Promise<T>,
+    wait: (ms: number) => Promise<unknown> = setTimeout,
+): Promise<T> {
+    for (let tries = 1; ; ++tries) {
+        try {
+            return await read()
+        } catch (e) {
+            const error = networkErrorOf(e)
+            if (error === undefined || networkTriesMax <= tries) {
+                throw e
+            }
+            const delayMs = networkDelayMs * 2 ** (tries - 1)
+            log.trace(`  network error (${error}), retrying #${tries} in ${delayMs} ms...`)
+            await wait(delayMs)
+        }
+    }
+}
+
+const networkCodes = new Set([
+    'ETIMEDOUT',
+    'ECONNRESET',
+    'EPIPE',
+    'UND_ERR_CONNECT_TIMEOUT',
+    'EAI_AGAIN',
+    'ENOTFOUND',
+])
+
+// undici rejects with a TypeError whose causes name the socket's error.
+function networkErrorOf(e: unknown, depth = 0): string | undefined {
+    if (!Error.isError(e) || depth >= 8) {
+        return undefined
+    }
+    if ('code' in e && typeof e.code === 'string' && networkCodes.has(e.code)) {
+        return e.code
+    }
+    if (e.message === 'terminated' || e.message.includes('socket hang up')) {
+        return e.message
+    }
+    return networkErrorOf(e.cause, depth + 1)
+}
+
 // eslint-disable-next-line @typescript-eslint/no-unnecessary-type-parameters
 export async function* pages<T, S>(
     context: Context,
@@ -337,9 +434,11 @@ export async function* pages<T, S>(
     errorMessage: string,
 ) {
     for (let next = ''; ;) {
-        const page = await jsonResponse<{ items: T[]; nextToken?: string }>(
-            awsRequest(context, 'GET', service, path + next),
-            errorMessage,
+        const page = await retryNetwork(context.log, () =>
+            jsonResponse<{ items: T[]; nextToken?: string }>(
+                awsRequest(context, 'GET', service, path + next),
+                errorMessage,
+            ),
         )
         for (const item of itemMap(page.items)) {
             yield item
@@ -375,6 +474,54 @@ export async function retry<T extends { url: string; text: () => Promise<string>
         log.trace(`  retrying #${retries + 1}... (${response.url} -> ${await response.text()})`)
         await setTimeout(delayMs(retries))
     }
+}
+
+/**
+Promise.all that settles only once every promise has: the first rejection is thrown after the
+rest are done, so that no request of a failed call is still in flight, or waiting on a rate
+limit, when its caller has moved on.
+*/
+export async function allSettledOrThrow<T extends readonly unknown[]>(values: {
+    [K in keyof T]: T[K] | Promise<T[K]>
+}): Promise<T> {
+    const results = await Promise.allSettled(values)
+    const settled: unknown[] = []
+    for (const result of results) {
+        if (result.status === 'rejected') {
+            throw result.reason
+        }
+        settled.push(result.value)
+    }
+    return settled as unknown as T
+}
+
+/**
+A read the deploying identity has no grant for fails naming the action and the README's upgrade
+section, instead of with AWS's answer: 0.6.4 needs two actions 0.6.3 did not.
+*/
+export async function withGrant<T>(action: string, read: () => Promise<T>): Promise<T> {
+    try {
+        return await read()
+    } catch (e) {
+        if (isAccessDenied(e)) {
+            throw new Error(
+                `${action} was refused: grant it to the deploying identity, as "Upgrading from 0.6.3" in the README of @movogo-io/deploy says.`,
+                { cause: e },
+            )
+        }
+        throw e
+    }
+}
+
+// Lambda refuses with a 403, the Tagging API with a 400, each saying so in the body. Another 403,
+// an expired token or a bad signature, is not a missing grant.
+function isAccessDenied(e: unknown) {
+    const body = (e as { response?: { body?: unknown } } | undefined)?.response?.body
+    return (
+        typeof body === 'string' &&
+        ((errorCode(body) ?? '').startsWith('AccessDenied') ||
+            body.includes('not authorized to perform'))
+    )
 }
 
 export function isNotFound(e: unknown) {

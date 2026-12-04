@@ -6,7 +6,7 @@ import { Resolver } from './lib/aws/resolve.js'
 import { checkEnvironmentSize } from './lib/aws/services/lambda.js'
 import { desiredLayers } from './lib/aws/services/layers.js'
 import { getCurrentState, sync } from './lib/aws/sync.js'
-import { getGlue, glueFilePath, stageEntrypoints } from './lib/glue.js'
+import { getGlue, glueFilePath, ownedNamesOf, stageEntrypoints } from './lib/glue.js'
 import { buildDirectory, externalModules, stage } from './lib/stage.js'
 
 export { destroy } from './lib/aws/destroy.js'
@@ -60,11 +60,12 @@ async function deployChecked(
     stagePath: string | undefined,
     stageDir: string | undefined,
 ) {
-    const resolver = new Resolver(context)
+    const reflection = reflect(path)
+    const resolver = new Resolver(context, async () => ownedNamesOf(await reflection))
     const [
         { service, implementations, publishTopics, corsSites, env, omit, newTimers, ...provider },
         reflected,
-    ] = await Promise.all([getGlue(path, envName, resolver, glueFile, context.log), reflect(path)])
+    ] = await Promise.all([getGlue(path, envName, resolver, glueFile, context.log), reflection])
     const entrypoints = stageEntrypoints(
         reflected,
         { omit, newTimers },
@@ -85,8 +86,7 @@ async function deployChecked(
             context,
             envName,
             service,
-            entrypoints.ownedNames,
-            resolver.accountFunctions(),
+            resolver.settledOwnFunctions(envName, service, env),
         ),
         stage(
             context.log,

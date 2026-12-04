@@ -585,13 +585,13 @@ describe('secret check', () => {
                 exitCode: 0,
                 out: [],
                 err: [],
-                calls: ['lambda /2015-03-31/functions/', 'ssm DescribeParameters'],
+                calls: ['ssm DescribeParameters', 'lambda /2015-03-31/functions/'],
                 sent: [
-                    {},
                     {
                         ParameterFilters: [{ Key: 'Path', Option: 'Recursive', Values: ['/dev'] }],
                         MaxResults: 50,
                     },
+                    {},
                 ],
             },
         )

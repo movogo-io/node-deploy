@@ -1,6 +1,6 @@
 import { jsonResponse, okResponse, throwOnNotOK } from '@riddance/fetch'
 import { setTimeout } from 'node:timers/promises'
-import { type Context, awsRequest } from '../lite.js'
+import { type Context, awsRequest, retryNetwork } from '../lite.js'
 
 export type AwsRole = {
     Arn: string
@@ -21,23 +21,27 @@ export async function getRole(
     prefix: string,
     service: string,
 ): Promise<AwsRole | undefined> {
-    const response = await awsRequest(
-        context,
-        'GET',
-        'iam',
-        `?Action=GetRole&RoleName=${prefix}-${service}-role&Version=2010-05-08`,
-    )
-
-    if (response.status === 404) {
-        return undefined
-    }
-    await throwOnNotOK(response, 'Error getting role')
-    const body = (await response.json()) as {
-        GetRoleResponse: {
-            GetRoleResult: {
-                Role: AwsRole
+    const body = await retryNetwork(context.log, async () => {
+        const response = await awsRequest(
+            context,
+            'GET',
+            'iam',
+            `?Action=GetRole&RoleName=${prefix}-${service}-role&Version=2010-05-08`,
+        )
+        if (response.status === 404) {
+            return undefined
+        }
+        await throwOnNotOK(response, 'Error getting role')
+        return (await response.json()) as {
+            GetRoleResponse: {
+                GetRoleResult: {
+                    Role: AwsRole
+                }
             }
         }
+    })
+    if (!body) {
+        return undefined
     }
     return body.GetRoleResponse.GetRoleResult.Role
 }
@@ -209,10 +213,12 @@ async function iamList(
 ) {
     const items: unknown[] = []
     for (let marker: string | undefined; ;) {
-        const body = await iam<unknown>(
-            context,
-            { Action: action, ...parameters, ...(marker && { Marker: marker }) },
-            doing,
+        const body = await retryNetwork(context.log, () =>
+            iam<unknown>(
+                context,
+                { Action: action, ...parameters, ...(marker && { Marker: marker }) },
+                doing,
+            ),
         )
         const page = member(member(body, `${action}Response`), `${action}Result`)
         // IAM answers null for an empty list; a missing one is an answer of another shape.

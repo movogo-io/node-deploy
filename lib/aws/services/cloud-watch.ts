@@ -1,6 +1,6 @@
 import { jsonResponse, okResponse } from '@riddance/fetch'
 import type { Json } from '@movogo-io/host/lib/context'
-import { type Context, awsRequest } from '../lite.js'
+import { type Context, awsRequest, retryNetwork } from '../lite.js'
 
 // spell-checker: ignore ispresent, CWLI
 
@@ -37,15 +37,17 @@ export function logQueryLink(
 export async function listLogGroups(context: Context, namePrefix: string) {
     const names: string[] = []
     for (let next: string | undefined; ;) {
-        const page = await jsonResponse<{
-            logGroups: { logGroupName: string }[]
-            nextToken?: string
-        }>(
-            logsRequest(context, 'DescribeLogGroups', {
-                logGroupNamePrefix: namePrefix,
-                nextToken: next,
-            }),
-            'Error listing log groups.',
+        const page = await retryNetwork(context.log, () =>
+            jsonResponse<{
+                logGroups: { logGroupName: string }[]
+                nextToken?: string
+            }>(
+                logsRequest(context, 'DescribeLogGroups', {
+                    logGroupNamePrefix: namePrefix,
+                    nextToken: next,
+                }),
+                'Error listing log groups.',
+            ),
         )
         names.push(...page.logGroups.map(group => group.logGroupName))
         if (!page.nextToken) {

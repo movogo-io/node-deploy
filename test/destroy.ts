@@ -802,3 +802,38 @@ describe('destroy', () => {
         }
     })
 })
+
+describe('a function gone since the plan', () => {
+    it('is no failure of destroy', async () => {
+        const aws = stubAws(call =>
+            call.method === 'DELETE' && call.path === '/2015-03-31/functions/w1-crew-get'
+                ? Response.json({ Type: 'User' }, { status: 404 })
+                : answer(call),
+        )
+        const { lines, context: logged } = logging()
+        try {
+            await executeDestroy(logged, 'w1', [
+                { kind: 'function', name: 'w1-crew-get' },
+                { kind: 'function', name: 'w1-crew-sweep' },
+            ])
+
+            assert.deepStrictEqual(
+                {
+                    deletes: aws.calls
+                        .filter(call => call.method === 'DELETE')
+                        .map(call => call.path),
+                    gone: lines.filter(line => line.includes('already gone')),
+                },
+                {
+                    deletes: [
+                        '/2015-03-31/functions/w1-crew-get',
+                        '/2015-03-31/functions/w1-crew-sweep',
+                    ],
+                    gone: ['function w1-crew-get was already gone'],
+                },
+            )
+        } finally {
+            aws.restore()
+        }
+    })
+})
